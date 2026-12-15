@@ -1,0 +1,1719 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Three.js Voxel Raptor Battle - Shader FX (threejs-skills 反映版)</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1b2330; font-family: sans-serif; }
+  canvas { display: block; }
+  canvas.pixel { image-rendering: pixelated; }
+  #ui { position: absolute; top: 12px; left: 12px; color: #fff; font-size: 13px; text-shadow: 0 1px 2px #000; max-width: calc(100% - 24px); }
+  #ui button { margin: 6px 6px 0 0; padding: 6px 14px; font-size: 14px; cursor: pointer; }
+  #ui button:focus-visible { outline: 3px solid #ffd54a; outline-offset: 2px; }
+  #ui .keys { line-height: 1.6; }
+  #hpText { display: inline-block; margin-top: 6px; font-weight: bold; }
+  #perf { position: absolute; left: 12px; bottom: 10px; color: #fff; font: 12px monospace; text-shadow: 0 1px 2px #000; }
+  #msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #fff; font-size: 16px; text-align: center; padding: 24px; background: #1b2330; white-space: pre-line; z-index: 10; }
+  #pauseOverlay { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; color: #fff; font-size: 28px; font-weight: bold; text-shadow: 0 2px 4px #000; pointer-events: none; background: rgba(0, 0, 0, 0.25); }
+  #hpBar { position: absolute; display: none; transform: translate(-50%, -100%); pointer-events: none; text-align: center; }
+  #hpBar .label { font-size: 11px; font-weight: bold; color: #fff; text-shadow: 0 1px 2px #000; margin-bottom: 2px; }
+  #hpBar .cells span { display: inline-block; width: 28px; height: 8px; margin: 0 1px; background: #e0342c; border: 2px solid #1a1a1a; }
+  #hpBar .cells span.empty { background: #3a3a3a; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="msg">three.js を読み込み中…</div>
+<div id="ui" role="group" aria-label="操作">
+  <div class="keys">ドラッグ / ←→：回転　ホイール / ↑↓：ズーム　R：視点リセット<br>Space / ゲームパッドA：攻撃　P：一時停止　H：影の範囲を表示</div>
+  <button id="attackBtn" type="button">攻撃</button>
+  <button id="reviveBtn" type="button">敵を復活</button>
+  <button id="pauseBtn" type="button" aria-pressed="false">一時停止</button>
+  <button id="pixelBtn" type="button" aria-pressed="false">ドット表示：OFF</button>
+  <button id="fxBtn" type="button" aria-pressed="true">影MOD風：ON</button>
+  <button id="shakeBtn" type="button" aria-pressed="true">画面揺れ：ON</button><br>
+  <span id="hpText">ラプトル HP 2 / 2</span>
+</div>
+<div id="hpBar" aria-hidden="true"><div class="label">RAPTOR</div><div class="cells"></div></div>
+<div id="pauseOverlay" aria-hidden="true">一時停止中</div>
+<div id="perf" aria-hidden="true"></div>
+<div id="status" class="sr" aria-live="polite"></div>
+
+<script>
+  // three.js（CDN）を読み込めない・実行時エラーが起きたときに、画面に理由を表示する
+  (function () {
+    var msg = document.getElementById('msg');
+    window.addEventListener('error', function (e) {
+      msg.style.display = 'flex';
+      if (e.target && e.target !== window && e.target.tagName === 'SCRIPT') {
+        msg.textContent = 'スクリプトを読み込めませんでした。\nネットワーク接続を確認してください。';
+      } else {
+        msg.textContent = 'エラーが発生しました：\n' + (e.message || '詳細は開発者ツールのコンソールを確認してください');
+      }
+    }, true);
+    setTimeout(function () {
+      if (!window.__sceneStarted && msg.textContent.indexOf('エラー') < 0) {
+        msg.textContent = 'three.js を読み込めませんでした。\nネットワーク接続を確認するか、同じフォルダで\npython -m http.server 8000\nを実行して http://localhost:8000/ から開いてください。';
+      }
+    }, 10000);
+  })();
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { SSAOPass } from 'three/addons/postprocessing/SSAOPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+// ===== 乱数（シード固定：同じ操作なら同じ結果になり、見た目の確認がしやすい） =====
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(20261215);
+
+const msgEl = document.getElementById('msg');
+function showMessage(text) { msgEl.textContent = text; msgEl.style.display = 'flex'; }
+
+// WebGL2 が使えない端末では、理由を表示して止める
+if (!document.createElement('canvas').getContext('webgl2')) {
+  showMessage('このブラウザ／端末では WebGL2 が使えないため表示できません。');
+  throw new Error('WebGL2 is not available');
+}
+
+// ===== 基本設定 =====
+const V = 0.06;     // 1ボクセルの大きさ（m）
+const MAX_HP = 2;   // ラプトルの体力（2発目でちりになる）
+
+// ドット感を保つため、アンチエイリアスは意図的に使わない（後段のポストエフェクトも同じ方針）
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+// shadow.radius でぼかせるのは PCFShadowMap（PCFSoftShadowMap では radius が無視される）
+renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; // 最後の OutputPass で1回だけ適用される
+renderer.toneMappingExposure = 1.0;
+renderer.info.autoReset = false; // ポストエフェクトでの複数回の描画をまとめて数える
+renderer.domElement.setAttribute('role', 'img');
+renderer.domElement.setAttribute('aria-label', 'スパルタ兵とボクセルのラプトルが向かい合う3D戦闘シーン。ラプトルの残りHPは画面左上に文字で表示されます。');
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+
+// ===== ピクセルテクスチャ（8×8 などの小さな画像をキャンバスで生成） =====
+// painter(x, y, rand) は [r, g, b]（0〜1）を返す。NearestFilter でドット感を保つ
+function makeTexture(size, painter, { color = true, seed = 1 } = {}) {
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = size;
+  const ctx = cv.getContext('2d');
+  const img = ctx.createImageData(size, size);
+  let s = seed;
+  const rand = () => ((s = (s * 16807) % 2147483647) / 2147483647);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const [r, g, b] = painter(x, y, rand);
+    const i = (y * size + x) * 4;
+    img.data[i] = Math.round(THREE.MathUtils.clamp(r, 0, 1) * 255);
+    img.data[i + 1] = Math.round(THREE.MathUtils.clamp(g, 0, 1) * 255);
+    img.data[i + 2] = Math.round(THREE.MathUtils.clamp(b, 0, 1) * 255);
+    img.data[i + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  // 色のテクスチャは sRGB、凹凸などのデータ用テクスチャは色変換しない
+  tex.colorSpace = color ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  return tex;
+}
+const gray = (v) => [v, v, v];
+// ブロックの縁：上と左は明るく、下と右は暗くして立体感を出す
+const bevel = (x, y, n) => (y === 0 || x === 0 ? 1.06 : (y === n - 1 || x === n - 1 ? 0.8 : 1));
+
+// 布・肌・革など（つやなし）
+const matteFn = (x, y, rand) => gray((0.86 + rand() * 0.14) * bevel(x, y, 8));
+// 金属：横方向のヘアライン＋ところどころの傷
+const metalFn = (() => {
+  const rows = Array.from({ length: 8 }, (_, i) => 0.84 + ((i * 37) % 11) / 11 * 0.16);
+  return (x, y, rand) => gray(Math.min(1.1, rows[y] * bevel(x, y, 8) + (rand() < 0.06 ? 0.15 : 0)));
+})();
+// 爬虫類のうろこ：互い違いに並んだ丸いうろこ
+const scaleFn = (x, y, rand) => {
+  const ox = (Math.floor(y / 4) % 2) * 2;
+  const cx = ((x + ox) % 4) - 1.5, cy = (y % 4) - 1.5;
+  const d = Math.hypot(cx, cy) / 2.1;
+  return gray((0.72 + 0.28 * (1 - d * d) + rand() * 0.06) * bevel(x, y, 8));
+};
+
+const TEX = {
+  matte: makeTexture(8, matteFn, { seed: 3 }),
+  matteBump: makeTexture(8, matteFn, { seed: 3, color: false }),
+  metal: makeTexture(8, metalFn, { seed: 5 }),
+  metalBump: makeTexture(8, metalFn, { seed: 5, color: false }),
+  scale: makeTexture(8, scaleFn, { seed: 7 }),
+  scaleBump: makeTexture(8, scaleFn, { seed: 7, color: false }),
+  grass: makeTexture(16, (x, y, rand) => {
+    const k = rand();
+    const base = k < 0.15 ? [0.30, 0.52, 0.20] : k < 0.55 ? [0.36, 0.60, 0.24] : k < 0.9 ? [0.42, 0.68, 0.28] : [0.55, 0.74, 0.30];
+    const b = bevel(x, y, 16) * 0.97;
+    return base.map(c => c * b);
+  }, { seed: 11 }),
+};
+TEX.grassBump = makeTexture(16, (x, y, rand) => gray(0.6 + rand() * 0.4), { seed: 13, color: false });
+
+// ===== 空（背景）と環境光（反射）は別々に用意する =====
+const SKY = {
+  top: new THREE.Color(0x3d6fb3),
+  mid: new THREE.Color(0x9fbfdc),
+  horizon: new THREE.Color(0xf3cf9e),
+  ground: new THREE.Color(0x5a4a36),
+};
+{
+  const cv = document.createElement('canvas');
+  cv.width = 2; cv.height = 256;
+  const ctx = cv.getContext('2d');
+  const grad = ctx.createLinearGradient(0, 0, 0, 256);
+  grad.addColorStop(0, '#3d6fb3');
+  grad.addColorStop(0.55, '#9fbfdc');
+  grad.addColorStop(1, '#f3cf9e');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 2, 256);
+  const bg = new THREE.CanvasTexture(cv);
+  bg.colorSpace = THREE.SRGBColorSpace;
+  scene.background = bg;
+}
+scene.fog = new THREE.Fog(SKY.horizon, 9, 28);
+
+// 太陽の向き（直接光と環境マップで共有）
+const SUN_DIR = new THREE.Vector3(-4, 4.2, 2.8).normalize();
+
+// 環境マップ：空と同じグラデーション＋太陽の明るい点から作る。
+// これが無いと金属（metalness が高い材質）は映り込む物が無く、黒っぽく平坦に見える
+{
+  const envScene = new THREE.Scene();
+  const skyGeo = new THREE.SphereGeometry(10, 32, 16);
+  const skyMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    uniforms: {
+      uTop: { value: SKY.top }, uMid: { value: SKY.mid },
+      uHorizon: { value: SKY.horizon }, uGround: { value: SKY.ground },
+    },
+    vertexShader: /* glsl */`
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: /* glsl */`
+      uniform vec3 uTop;
+      uniform vec3 uMid;
+      uniform vec3 uHorizon;
+      uniform vec3 uGround;
+      varying vec3 vDir;
+      void main() {
+        float y = vDir.y;
+        vec3 upper = mix(uMid, uTop, smoothstep(0.35, 1.0, y));
+        vec3 sky = mix(uHorizon, upper, smoothstep(0.0, 0.35, y));
+        vec3 below = mix(uHorizon, uGround, smoothstep(0.0, 0.25, -y));
+        gl_FragColor = vec4(y >= 0.0 ? sky : below, 1.0);
+      }`,
+  });
+  envScene.add(new THREE.Mesh(skyGeo, skyMat));
+  const sunGeo = new THREE.SphereGeometry(0.6, 16, 8);
+  const sunMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(6.0, 4.6, 3.2) }); // 1より大きい値＝強い光
+  const sunDisc = new THREE.Mesh(sunGeo, sunMat);
+  sunDisc.position.copy(SUN_DIR).multiplyScalar(9);
+  envScene.add(sunDisc);
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(envScene, 0.04).texture;
+  // 作るためだけに使った物は解放する
+  pmrem.dispose(); skyGeo.dispose(); skyMat.dispose(); sunGeo.dispose(); sunMat.dispose();
+}
+
+const camera = new THREE.PerspectiveCamera(35, innerWidth / innerHeight, 0.1, 40);
+camera.position.set(-5.2, 2.3, 0.6);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 0.9, 1.5);
+controls.enableDamping = true;
+const HOME_VIEW = { pos: camera.position.clone(), target: controls.target.clone() };
+
+// 環境マップと二重にならないよう、半球光は弱めにする
+scene.add(new THREE.HemisphereLight(0x9cc0ff, 0x6a5232, 0.3));
+// 太陽：低めの角度・暖色。影の範囲はキャラ配置後に合わせる（fitShadowFrustum）
+const sun = new THREE.DirectionalLight(0xffd6a0, 3.4);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048); // 範囲を絞るので 4096 → 2048 に下げても細かさは保てる
+sun.shadow.bias = -0.0002;
+sun.shadow.normalBias = 0.012;
+sun.shadow.radius = 3;
+scene.add(sun, sun.target);
+// 反対側からの弱い青い補助光（影の中が真っ黒にならないように）
+const skyFill = new THREE.DirectionalLight(0x86a8ff, 0.35);
+skyFill.position.set(3, 2, -2);
+scene.add(skyFill);
+
+// 地面：草ブロックのタイル（ピクセルテクスチャ＋凹凸）
+{
+  const g = new THREE.BoxGeometry(0.5, 0.1, 0.5);
+  const mat = new THREE.MeshStandardMaterial({ map: TEX.grass, bumpMap: TEX.grassBump, bumpScale: 1.2, roughness: 0.95, envMapIntensity: 0.3 });
+  const tiles = new THREE.InstancedMesh(g, mat, 256);
+  const m = new THREE.Matrix4(), c = new THREE.Color();
+  let n = 0;
+  for (let i = -8; i < 8; i++) for (let j = -8; j < 8; j++) {
+    m.setPosition(i * 0.5 + 0.25, -0.05, j * 0.5 + 0.25);
+    tiles.setMatrixAt(n, m);
+    tiles.setColorAt(n++, c.setScalar((i + j) & 1 ? 0.9 : 1.0));
+  }
+  tiles.receiveShadow = true;
+  scene.add(tiles);
+}
+
+// ===== パレット =====
+const PAL_PLAYER = {
+  skin:     { c: 0xc88660 },
+  skinDark: { c: 0xa86a48 },
+  eye:      { c: 0x111111 },
+  bronze:   { c: 0xc9a050, metal: true },
+  bronzeDk: { c: 0x8a6a30, metal: true },
+  red:      { c: 0xb02a22 },
+  redDark:  { c: 0x7a1c18 },
+  leather:  { c: 0x5a3a22 },
+  black:    { c: 0x1e1814 },
+  blade:    { c: 0xd8d0b0, metal: true },
+  copper:   { c: 0xb8743c, metal: true },
+  copperDk: { c: 0x7e4a24, metal: true },
+};
+// ラプトル：青灰色の体に濃い縞、クリーム色の腹、オレンジの目
+const PAL_RAPTOR = {
+  blue:    { c: 0x4d72a0 },
+  blueDk:  { c: 0x2f4b73 },
+  stripe:  { c: 0x233957 },
+  belly:   { c: 0xc8c1a6 },
+  eye:     { c: 0xf2a21c },
+  pupil:   { c: 0x111111 },
+  teeth:   { c: 0xf3efe2 },
+  mouth:   { c: 0x7a2c2c },
+  claw:    { c: 0x1f1f22, metal: true }, // 爪はつやを出す
+  nostril: { c: 0x16202c },
+};
+// マテリアル：ピクセルテクスチャ（map）と凹凸（bumpMap）で陰影を付ける。
+// envMapIntensity で環境マップの効き具合を材質ごとに調整（金属は強く、布や肌は弱く）
+const MAT = {
+  matte: new THREE.MeshStandardMaterial({ map: TEX.matte, bumpMap: TEX.matteBump, bumpScale: 1.0, roughness: 0.85, metalness: 0, envMapIntensity: 0.35 }),
+  metal: new THREE.MeshStandardMaterial({ map: TEX.metal, bumpMap: TEX.metalBump, bumpScale: 0.8, roughness: 0.32, metalness: 0.75, envMapIntensity: 1.0 }),
+};
+const MAT_RAPTOR = {
+  matte: new THREE.MeshStandardMaterial({ map: TEX.scale, bumpMap: TEX.scaleBump, bumpScale: 2.0, roughness: 0.6, metalness: 0, envMapIntensity: 0.5 }),
+  metal: new THREE.MeshStandardMaterial({ map: TEX.metal, bumpMap: TEX.metalBump, bumpScale: 0.8, roughness: 0.25, metalness: 0.3, envMapIntensity: 0.8 }),
+};
+const BOX_GEO = new THREE.BoxGeometry(V, V, V);
+
+// ===== ボクセルを塗る関数 =====
+function cell(g, cx, cy, cz, color) {
+  const key = `${cx},${cy},${cz}`;
+  if (color === null) g.userData.cells.delete(key);
+  else g.userData.cells.set(key, [cx, cy, cz, color]);
+}
+function box(g, x0, y0, z0, w, h, d, color) {
+  for (let i = 0; i < w; i++) for (let j = 0; j < h; j++) for (let k = 0; k < d; k++)
+    cell(g, x0 + i + 0.5, y0 + j + 0.5, z0 + k + 0.5, color);
+}
+const pick = (color, px, py, pz, n) => (typeof color === 'function' ? color(px, py, pz, n) : color);
+function fillEllipsoid(g, cx, cy, cz, rx, ry, rz, color) {
+  for (let x = Math.floor(cx - rx) - 1; x <= Math.ceil(cx + rx); x++)
+    for (let y = Math.floor(cy - ry) - 1; y <= Math.ceil(cy + ry); y++)
+      for (let z = Math.floor(cz - rz) - 1; z <= Math.ceil(cz + rz); z++) {
+        const px = x + 0.5, py = y + 0.5, pz = z + 0.5;
+        const dx = (px - cx) / rx, dy = (py - cy) / ry, dz = (pz - cz) / rz;
+        if (dx * dx + dy * dy + dz * dz > 1) continue;
+        const n = new THREE.Vector3(dx, dy, dz);
+        if (n.lengthSq() < 1e-6) n.set(0, 1, 0); // 長さ0のベクトルを正規化しない
+        cell(g, px, py, pz, pick(color, px, py, pz, n.normalize()));
+      }
+}
+function capsule(g, a, b, r0, r1, color) {
+  const A = new THREE.Vector3(...a), B = new THREE.Vector3(...b);
+  const AB = B.clone().sub(A), len2 = AB.lengthSq();
+  const R = Math.max(r0, r1);
+  const min = A.clone().min(B).subScalar(R + 1), max = A.clone().max(B).addScalar(R + 1);
+  const p = new THREE.Vector3(), q = new THREE.Vector3();
+  for (let x = Math.floor(min.x); x <= Math.ceil(max.x); x++)
+    for (let y = Math.floor(min.y); y <= Math.ceil(max.y); y++)
+      for (let z = Math.floor(min.z); z <= Math.ceil(max.z); z++) {
+        p.set(x + 0.5, y + 0.5, z + 0.5);
+        const t = THREE.MathUtils.clamp(p.clone().sub(A).dot(AB) / len2, 0, 1);
+        q.copy(A).addScaledVector(AB, t);
+        const d = p.distanceTo(q);
+        if (d > r0 + (r1 - r0) * t) continue;
+        const n = d > 1e-6 ? p.clone().sub(q).divideScalar(d) : new THREE.Vector3(0, 1, 0);
+        cell(g, p.x, p.y, p.z, pick(color, p.x, p.y, p.z, n));
+      }
+}
+
+// ===== モデル組み立ての共通部品 =====
+function createBuilder() {
+  const root = new THREE.Group();
+  scene.add(root);
+  const parts = [];
+  const part = (parent, x = 0, y = 0, z = 0) => {
+    const g = new THREE.Group();
+    g.position.set(x * V, y * V, z * V);
+    g.userData.cells = new Map();
+    parent.add(g);
+    parts.push(g);
+    return g;
+  };
+  // 塗った内容を InstancedMesh にまとめる（mats でマテリアルを差し替え可能）
+  const build = (pal, mats = MAT) => {
+    const meshes = [];
+    const m = new THREE.Matrix4(), col = new THREE.Color();
+    for (const g of parts) {
+      for (const kind of ['matte', 'metal']) {
+        const list = [...g.userData.cells.values()].filter(([, , , c]) => {
+          if (!pal[c]) throw new Error(`パレットに無い色名です: ${c}`);
+          return !!pal[c].metal === (kind === 'metal');
+        });
+        if (!list.length) continue;
+        const im = new THREE.InstancedMesh(BOX_GEO, mats[kind], list.length);
+        list.forEach(([x, y, z, c], i) => {
+          m.setPosition(x * V, y * V, z * V);
+          im.setMatrixAt(i, m);
+          col.set(pal[c].c).multiplyScalar(0.93 + rng() * 0.12);
+          im.setColorAt(i, col);
+        });
+        im.castShadow = im.receiveShadow = true;
+        im.userData.orig = im.instanceColor.array.slice(); // 現在の基本色（傷の血も含む）
+        im.userData.base = im.instanceColor.array.slice(); // 生成時の色（復活時に戻す）
+        im.userData.local = list.map(([x, y, z]) => new THREE.Vector3(x * V, y * V, z * V));
+        g.add(im);
+        meshes.push(im);
+      }
+    }
+    return meshes;
+  };
+  return { root, part, build };
+}
+
+// ===== プレイヤー（スパルタ兵） =====
+const POSES = {
+  guard:      { rs: [-0.35, 0, -0.2],  re: -1.0,  rw: 0.5,  ls: [-0.45, 0, 0.3],  le: [-1.0, -0.45], tx: 0.04,  ty: 0,     crouch: 0.2 },
+  windup:     { rs: [-3.2, 0, -0.1],   re: -1.5,  rw: 0.3,  ls: [-0.9, 0, 0.35],  le: [-0.9, -0.6],  tx: -0.18, ty: -0.4,  crouch: 0.4 },
+  windupHold: { rs: [-3.35, 0, -0.1],  re: -1.6,  rw: 0.15, ls: [-0.95, 0, 0.35], le: [-0.9, -0.65], tx: -0.22, ty: -0.45, crouch: 0.45 },
+  strike:     { rs: [-1.2, 0, -0.05],  re: -0.05, rw: 0.5,  ls: [-0.1, 0, 0.35],  le: [-0.6, -0.2],  tx: 0.35,  ty: 0.3,   crouch: 0.9 },
+  follow:     { rs: [-0.95, 0, -0.05], re: -0.05, rw: 0.75, ls: [-0.1, 0, 0.35],  le: [-0.6, -0.2],  tx: 0.38,  ty: 0.35,  crouch: 0.95 },
+};
+
+function createWarrior(pal, { legs: legSetup, guardPose }) {
+  const { root, part, build } = createBuilder();
+
+  const hips = part(root, 0, 13, 0);
+  box(hips, -4, -1, -2, 8, 3, 4, 'red');
+  box(hips, -4, 1, -2, 8, 1, 4, 'leather');
+  for (let i = 0; i < 8; i++) {
+    const len = i % 2 ? 2 : 3;
+    const color = i % 2 ? 'redDark' : 'red';
+    box(hips, -4 + i, -1 - len, 1, 1, len, 1, color);
+    box(hips, -4 + i, -1 - len, -2, 1, len, 1, color);
+  }
+
+  const torso = part(hips, 0, 2, 0);
+  box(torso, -4, 0, -2, 8, 8, 4, 'skin');
+  box(torso, -5, 4, -2, 10, 4, 4, 'skin');
+  box(torso, -3, 5, 1, 6, 1, 1, 'skinDark');
+  for (const y of [1, 3]) box(torso, -2, y, 1, 4, 1, 1, 'skinDark');
+  box(torso, 0, 0, 1, 1, 5, 1, 'skinDark');
+  box(torso, -1, 8, -1, 2, 1, 2, 'skin');
+
+  const head = part(torso, 0, 9, 0);
+  box(head, -2.5, 0, -2.5, 5, 5, 5, 'skin');
+  box(head, -3, 0, -3, 6, 6, 6, 'bronze');
+  for (const x of [-1.5, -0.5, 0.5, 1.5]) cell(head, x, 3.5, 2.5, null);
+  for (const y of [1.5, 2.5]) for (const x of [-0.5, 0.5]) cell(head, x, y, 2.5, null);
+  cell(head, -1.0, 3.5, 2.0, 'eye');
+  cell(head, 1.0, 3.5, 2.0, 'eye');
+  box(head, -3, 4, -3, 6, 1, 6, 'bronzeDk');
+  box(head, -3, 0, -3, 6, 1, 1, 'bronzeDk');
+  box(head, -0.5, 6, -3.5, 1, 2, 7, 'red');
+  box(head, -0.5, 8, -2.5, 1, 1, 5, 'red');
+  box(head, -0.5, 5, -4, 1, 3, 1, 'redDark');
+
+  const makeArm = (side) => {
+    const shoulder = part(torso, side * 6.5, 7, 0);
+    box(shoulder, -1.5, -5, -1.5, 3, 6, 3, 'skin');
+    box(shoulder, -1.5, 0, -1.5, 3, 1, 3, 'skinDark');
+    const elbow = part(shoulder, 0, -5, 0);
+    box(elbow, -1.5, -4, -1.5, 3, 4, 3, 'skin');
+    const hand = part(elbow, 0, -4, 0);
+    box(hand, -1.5, -2, -1.5, 3, 2, 3, 'skin');
+    return { shoulder, elbow, hand };
+  };
+  const rightArm = makeArm(-1);
+  const leftArm = makeArm(1);
+  box(rightArm.elbow, -1.5, -3, -1.5, 3, 2, 3, 'bronze');
+
+  const sword = part(rightArm.hand, 0, -1, 0);
+  box(sword, -0.5, -2, -0.5, 1, 3, 1, 'black');
+  box(sword, -1.5, 1, -0.5, 3, 1, 1, 'black');
+  [1, 1, 3, 3, 3, 3, 3, 3, 1, 1, 1].forEach((w, i) => box(sword, -w / 2, 2 + i, -0.5, w, 1, 1, 'blade'));
+  box(sword, -0.5, 4, -0.5, 1, 6, 1, 'bronze');
+  sword.rotation.x = Math.PI / 2;
+  const trailBase = new THREE.Object3D(); trailBase.position.y = 4 * V; sword.add(trailBase);
+  const trailTip = new THREE.Object3D(); trailTip.position.y = 13 * V; sword.add(trailTip);
+
+  const shield = part(root);
+  const R = 7;
+  for (let i = -R; i < R; i++) for (let j = -R; j < R; j++) {
+    const x = i + 0.5, y = j + 0.5, r = Math.hypot(x, y);
+    if (r > R) continue;
+    let c = 'copper';
+    if (r > R - 1.2) c = 'copperDk';
+    else if (Math.abs((3 - 1.6 * Math.abs(x)) - y) < 0.8 && y > -5) c = 'copperDk';
+    cell(shield, x, y, 0.5, c);
+    cell(shield, x, y, -0.5, 'leather');
+    if (r < 2) cell(shield, x, y, 1.5, 'copper');
+  }
+
+  const legs = legSetup.map(([side, hipBase, kneeBase, kneeCrouch]) => {
+    const hip = part(hips, side * 2, -1, 0);
+    box(hip, -1.5, -6, -1.5, 3, 6, 3, 'skin');
+    const knee = part(hip, 0, -6, 0);
+    box(knee, -1.5, -5, -1.5, 3, 5, 3, 'skin');
+    box(knee, -1.5, -4, 0.5, 3, 4, 1, 'bronze');
+    box(knee, -1.5, -4, -0.5, 1, 4, 1, 'bronze');
+    box(knee, 0.5, -4, -0.5, 1, 4, 1, 'bronze');
+    cell(knee, 0, -2.5, 1.5, 'bronzeDk');
+    const ankle = part(knee, 0, -5, 0);
+    box(ankle, -1.5, -1, -1.5, 3, 1, 5, 'skin');
+    box(ankle, -1.5, -2, -1.5, 3, 1, 5, 'black');
+    box(ankle, -1.5, -1, 1.5, 3, 1, 1, 'black');
+    const sole = new THREE.Object3D(); sole.position.y = -2 * V; ankle.add(sole);
+    return { hip, knee, ankle, sole, hipBase, kneeBase, kneeCrouch };
+  });
+
+  const meshes = build(pal);
+
+  function applyPose(p, t) {
+    const breath = Math.sin(t * 2);
+    hips.rotation.y = p.ty * 0.3;
+    torso.rotation.set(p.tx + breath * 0.01, p.ty, 0);
+    head.rotation.set(-p.tx * 0.6, -p.ty * 0.8 + Math.sin(t * 0.5) * 0.1, 0);
+    rightArm.shoulder.rotation.set(p.rs[0] + breath * 0.02, p.rs[1], p.rs[2]);
+    rightArm.elbow.rotation.x = p.re;
+    rightArm.hand.rotation.x = p.rw;
+    leftArm.shoulder.rotation.set(p.ls[0], p.ls[1], p.ls[2]);
+    leftArm.elbow.rotation.set(p.le[0], 0, p.le[1]);
+    for (const L of legs) {
+      L.hip.rotation.x = L.hipBase - 0.35 * p.crouch;
+      L.knee.rotation.x = L.kneeBase + L.kneeCrouch * p.crouch;
+      L.ankle.rotation.x = -(L.hip.rotation.x + L.knee.rotation.x);
+    }
+  }
+  // 毎回の配列生成を避け、使い回しのベクトルで足裏の高さを求める
+  const tmpV = new THREE.Vector3();
+  function groundFeet() {
+    root.position.y = 0;
+    root.updateMatrixWorld(true);
+    let minY = Infinity;
+    for (const L of legs) minY = Math.min(minY, L.sole.getWorldPosition(tmpV).y);
+    root.position.y = -minY;
+    root.updateMatrixWorld(true);
+  }
+
+  const w = { root, torso, leftArm, sword, shield, trailBase, trailTip, meshes, applyPose, groundFeet };
+  mountShield(w, guardPose);
+  return w;
+}
+
+// 盾を左手に固定（手・前腕が盾の表へ突き抜けないよう自動計算）
+function mountShield(w, guardPose) {
+  const { root, leftArm, shield } = w;
+  w.applyPose(guardPose, 0);
+  w.groundFeet();
+  const normal = new THREE.Vector3(0.3, 0.05, 1).normalize().applyQuaternion(root.quaternion);
+  const handCenter = leftArm.hand.localToWorld(new THREE.Vector3(0, -1 * V, 0));
+  let maxDot = 0;
+  const p = new THREE.Vector3();
+  for (const g of [leftArm.shoulder, leftArm.elbow, leftArm.hand]) {
+    for (const [x, y, z] of g.userData.cells.values()) {
+      g.localToWorld(p.set(x * V, y * V, z * V));
+      maxDot = Math.max(maxDot, p.sub(handCenter).dot(normal));
+    }
+  }
+  const center = handCenter.clone().addScaledVector(normal, maxDot + 0.87 * V + 1.0 * V + 0.15 * V);
+  const xAxis = new THREE.Vector3(0, 1, 0).cross(normal).normalize();
+  const yAxis = normal.clone().cross(xAxis);
+  const worldQ = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(xAxis, yAxis, normal));
+  shield.position.copy(root.worldToLocal(center));
+  shield.quaternion.copy(root.quaternion.clone().invert().multiply(worldQ));
+  leftArm.hand.attach(shield);
+}
+
+// ===== ラプトル（正面 +Z、左側 +X） =====
+const raptorSkin = (px, py, pz, n) => {
+  if (n.y < -0.4) return 'belly';
+  if (n.y > 0.75) return 'blueDk';
+  if (Math.abs(n.x) > 0.3 && (((Math.floor(pz * 0.75 + py * 0.35) % 3) + 3) % 3) === 0) return 'stripe';
+  return 'blue';
+};
+
+function createRaptor(pal) {
+  const { root, part, build } = createBuilder();
+
+  const pelvis = part(root, 0, 17, 0);
+  const torso = part(pelvis);
+  fillEllipsoid(torso, 0, 1, 3.5, 3.0, 3.3, 7.0, raptorSkin);
+  fillEllipsoid(torso, 0, 0.2, 8, 2.8, 3.2, 3.5, raptorSkin);
+  const chestTarget = new THREE.Object3D(); chestTarget.position.set(0, 0, 10 * V); torso.add(chestTarget);
+
+  const arms = [1, -1].map((side) => {
+    const arm = part(torso, side * 2, -1, 8.5);
+    capsule(arm, [0, 0, 0], [side * 0.5, -2.5, 1], 0.9, 0.8, raptorSkin);
+    capsule(arm, [side * 0.5, -2.5, 1], [side * 0.5, -3.5, 3], 0.8, 0.75, raptorSkin);
+    cell(arm, side * 0.5, -4.5, 3.5, 'claw');
+    cell(arm, side * 0.5, -4.5, 2.5, 'claw');
+    return arm;
+  });
+
+  const neck = part(torso, 0, 2.5, 9.5);
+  capsule(neck, [0, 0, 0], [0, 4, 1.5], 2.3, 1.9, raptorSkin);
+  capsule(neck, [0, 4, 1.5], [0, 7, 2.5], 1.9, 1.6, raptorSkin);
+
+  const head = part(neck, 0, 7.5, 3);
+  fillEllipsoid(head, 0, 1, 1.2, 2.0, 2.0, 2.6, raptorSkin);
+  fillEllipsoid(head, 0, 0.5, 4.8, 1.45, 1.35, 3.6, raptorSkin);
+  for (const x of [-0.5, 0.5]) for (let z = 2.5; z <= 7.5; z += 1) {
+    cell(head, x, -0.5, z, Math.round(z - 0.5) % 2 === 0 ? 'teeth' : 'belly');
+  }
+  for (const s of [-1, 1]) {
+    cell(head, s * 1.5, 1.5, 1.5, 'eye');
+    cell(head, s * 1.5, 1.5, 2.5, 'pupil');
+    cell(head, s * 1.5, 2.5, 1.5, 'blueDk');
+    cell(head, s * 1.5, 2.5, 2.5, 'blueDk');
+    cell(head, s * 0.5, 0.5, 7.5, 'nostril');
+  }
+  const hpAnchor = new THREE.Object3D(); hpAnchor.position.set(0, 4 * V, 2 * V); head.add(hpAnchor);
+
+  const jaw = part(head, 0, -1, 1);
+  fillEllipsoid(jaw, 0, -0.8, 3.0, 1.3, 0.9, 3.2, (px, py, pz, n) => {
+    if (py > -1) return Math.round(pz - 0.5) % 2 === 1 ? 'teeth' : 'mouth';
+    return n.y < -0.2 ? 'belly' : 'blue';
+  });
+
+  const tail = [];
+  let parent = torso, pos = [0, 2, -3];
+  for (const [dy, dz, r0, r1] of [[0.8, -6, 2.6, 1.9], [0.4, -6, 1.9, 1.3], [0.2, -6, 1.3, 0.9], [0, -7, 0.9, 0.75]]) {
+    const seg = part(parent, ...pos);
+    capsule(seg, [0, 0, 0], [0, dy, dz], r0, r1, raptorSkin);
+    tail.push(seg);
+    parent = seg;
+    pos = [0, dy, dz];
+  }
+
+  const legs = [1, -1].map((side) => {
+    const hip = part(pelvis, side * 2, -0.5, 0.5);
+    capsule(hip, [0, 0, 0], [0, -6, 2.5], 2.4, 1.4, raptorSkin);
+    const knee = part(hip, 0, -6, 2.5);
+    capsule(knee, [0, 0, 0], [0, -6, -2.5], 1.3, 1.0, raptorSkin);
+    const ankle = part(knee, 0, -6, -2.5);
+    capsule(ankle, [0, 0, 0], [0, -4, 1], 1.0, 0.9, raptorSkin);
+    const foot = part(ankle, 0, -4, 1);
+    const o = side * 1.5, inn = -side * 1.5;
+    for (const z of [-1.5, -0.5, 0.5, 1.5, 2.5]) for (const x of [-0.5, 0.5]) cell(foot, x, -0.5, z, 'blue');
+    for (const z of [-1.5, -0.5, 0.5]) for (const x of [-0.5, 0.5]) cell(foot, x, 0.5, z, 'blue');
+    for (const x of [-0.5, 0.5]) cell(foot, x, -0.5, 3.5, 'claw');
+    cell(foot, o, -0.5, 0.5, 'blue'); cell(foot, o, -0.5, 1.5, 'blue'); cell(foot, o, -0.5, 2.5, 'claw');
+    cell(foot, inn, -0.5, -0.5, 'blue');
+    cell(foot, inn, 0.5, 0.5, 'claw');
+    cell(foot, inn, 1.5, 0.5, 'claw');
+    cell(foot, inn, 2.5, 1.5, 'claw');
+    const sole = new THREE.Object3D(); sole.position.y = -1 * V; foot.add(sole);
+    return { side, hip, knee, ankle, foot, sole };
+  });
+
+  const meshes = build(pal, MAT_RAPTOR); // うろこのテクスチャを使う
+
+  function applyPose(t, s) {
+    const hurt = s.hurt || 0, walk = s.walk || 0, phase = s.phase || 0;
+    const br = Math.sin(t * 2.2);
+    torso.rotation.set(-0.28 * hurt + 0.015 * br + 0.04 * walk * Math.sin(phase * 2), 0, 0.03 * walk * Math.sin(phase));
+    neck.rotation.set(0.06 * Math.sin(t * 1.3) - 0.45 * hurt, 0.12 * Math.sin(t * 0.6) * (1 - hurt), 0);
+    head.rotation.set(0.15 + 0.1 * Math.sin(t * 1.3 + 0.8) - 0.25 * hurt, 0, 0);
+    jaw.rotation.x = 0.05 + 0.04 * Math.sin(t * 3) + 0.65 * hurt;
+    for (let i = 0; i < tail.length; i++) {
+      tail[i].rotation.y = Math.sin(t * 1.6 - i * 0.7) * (0.1 + 0.08 * walk);
+      tail[i].rotation.x = 0.04 * Math.sin(t * 1.1 - i * 0.5) + (i === 0 ? 0.3 : 0.08) * hurt;
+    }
+    for (const a of arms) a.rotation.x = 0.1 * Math.sin(t * 1.7) - 0.8 * hurt;
+    for (const L of legs) {
+      const ph = phase + (L.side > 0 ? 0 : Math.PI);
+      const swing = Math.sin(ph) * walk;
+      const lift = Math.max(0, Math.cos(ph)) * walk;
+      L.hip.rotation.x = -0.45 * swing - 0.15 * hurt;
+      L.knee.rotation.x = 0.55 * lift + 0.1 * hurt;
+      L.ankle.rotation.x = -0.35 * lift;
+      L.foot.rotation.x = -(L.hip.rotation.x + L.knee.rotation.x + L.ankle.rotation.x);
+    }
+  }
+  const tmpV = new THREE.Vector3();
+  function groundFeet(hop = 0) {
+    root.position.y = 0;
+    root.updateMatrixWorld(true);
+    let minY = Infinity;
+    for (const L of legs) minY = Math.min(minY, L.sole.getWorldPosition(tmpV).y);
+    root.position.y = -minY + hop;
+    root.updateMatrixWorld(true);
+  }
+
+  return { root, torso, chestTarget, hpAnchor, meshes, applyPose, groundFeet };
+}
+
+// ===== 生成 =====
+const player = createWarrior(PAL_PLAYER, {
+  legs: [[1, -0.3, 0.2, 0.7], [-1, 0.2, 0.05, 0.8]],
+  guardPose: POSES.guard,
+});
+const raptor = createRaptor(PAL_RAPTOR);
+raptor.root.rotation.y = Math.PI;
+
+// ===== ボクセルのワールド座標を調べる補助関数（使い回しの変数で、毎回の生成を避ける） =====
+const _m = new THREE.Matrix4(), _p = new THREE.Vector3(), _q = new THREE.Quaternion(), _s = new THREE.Vector3();
+const randUnit = (out = new THREE.Vector3()) => out.set(rng() - 0.5, rng() - 0.5, rng() - 0.5).normalize();
+function forEachVoxel(meshes, cb) {
+  for (const im of meshes) {
+    for (let i = 0; i < im.count; i++) {
+      im.getMatrixAt(i, _m);
+      _m.premultiply(im.matrixWorld);
+      _p.setFromMatrixPosition(_m);
+      cb(_p, im, i);
+    }
+  }
+}
+function bladePoint(w) {
+  const a = w.trailBase.getWorldPosition(new THREE.Vector3());
+  const b = w.trailTip.getWorldPosition(new THREE.Vector3());
+  return a.lerp(b, 0.55);
+}
+// 剣（7点）とラプトルのボクセルの最短距離
+const _bladeA = new THREE.Vector3(), _bladeB = new THREE.Vector3(), _hitPoint = new THREE.Vector3();
+const _bladeSamples = Array.from({ length: 7 }, () => new THREE.Vector3());
+function bladeToRaptor() {
+  player.trailBase.getWorldPosition(_bladeA);
+  player.trailTip.getWorldPosition(_bladeB);
+  for (let i = 0; i < _bladeSamples.length; i++) _bladeSamples[i].lerpVectors(_bladeA, _bladeB, i / 6);
+  raptor.root.updateMatrixWorld(true);
+  let best = Infinity;
+  forEachVoxel(raptor.meshes, (p) => {
+    for (const s of _bladeSamples) {
+      const d = s.distanceToSquared(p);
+      if (d < best) { best = d; _hitPoint.copy(p); }
+    }
+  });
+  return { dist: Math.sqrt(best), point: _hitPoint }; // point は使い回しの変数。保持するときは copy すること
+}
+
+// ===== ラプトルの配置（剣が胸に届き、体がプレイヤーにめり込まない位置を自動計算） =====
+let HIT_RADIUS = 0.3;
+{
+  raptor.applyPose(0, {});
+  raptor.groundFeet();
+  player.applyPose(POSES.strike, 0);
+  player.groundFeet();
+  const hitRef = bladePoint(player);
+  const chest = raptor.chestTarget.getWorldPosition(new THREE.Vector3());
+  raptor.root.position.x += hitRef.x - chest.x;
+  raptor.root.position.z += hitRef.z - chest.z;
+  raptor.root.updateMatrixWorld(true);
+
+  const BAND = 0.1;
+  const playerFront = new Map();
+  const bodyMeshes = player.meshes.filter(im => im.parent !== player.sword);
+  for (const pose of [POSES.guard, POSES.strike, POSES.follow]) {
+    player.applyPose(pose, 0);
+    player.groundFeet();
+    forEachVoxel(bodyMeshes, (p) => {
+      const b = Math.floor(p.y / BAND);
+      playerFront.set(b, Math.max(playerFront.get(b) ?? -Infinity, p.z));
+    });
+  }
+  const raptorBack = new Map();
+  forEachVoxel(raptor.meshes, (p) => {
+    const b = Math.floor(p.y / BAND);
+    raptorBack.set(b, Math.min(raptorBack.get(b) ?? Infinity, p.z));
+  });
+  let need = 0;
+  for (const [b, rz] of raptorBack) for (const db of [-1, 0, 1]) {
+    const pz = playerFront.get(b + db);
+    if (pz !== undefined) need = Math.max(need, pz + 0.12 - rz);
+  }
+  raptor.root.position.z += need;
+  raptor.root.updateMatrixWorld(true);
+
+  player.applyPose(POSES.strike, 0);
+  player.groundFeet();
+  HIT_RADIUS = Math.max(0.2, bladeToRaptor().dist + 0.12);
+  player.applyPose(POSES.guard, 0);
+  player.groundFeet();
+}
+raptor.baseX = raptor.root.position.x;
+raptor.baseZ = raptor.root.position.z;
+
+// ===== 影の範囲をキャラに合わせて絞る（解像度を上げる前に範囲を絞る） =====
+const shadowHelper = new THREE.CameraHelper(sun.shadow.camera); // H キーで表示して範囲を確認できる
+shadowHelper.visible = false;
+scene.add(shadowHelper);
+{
+  const bounds = new THREE.Box3();
+  for (const pose of [POSES.guard, POSES.windupHold, POSES.strike]) {
+    player.applyPose(pose, 0);
+    player.groundFeet();
+    forEachVoxel(player.meshes, (p) => bounds.expandByPoint(p));
+  }
+  player.applyPose(POSES.guard, 0);
+  player.groundFeet();
+  forEachVoxel(raptor.meshes, (p) => bounds.expandByPoint(p));
+  bounds.max.z += 0.8;       // ノックバックで下がる分
+  bounds.expandByScalar(0.6); // 飛び散るブロックや血の分の余白
+  bounds.min.y = 0;
+  const center = bounds.getCenter(new THREE.Vector3());
+  const radius = bounds.getBoundingSphere(new THREE.Sphere()).radius;
+  sun.target.position.copy(center);
+  sun.position.copy(center).addScaledVector(SUN_DIR, radius + 6);
+  Object.assign(sun.shadow.camera, { left: -radius, right: radius, top: radius, bottom: -radius, near: 0.5, far: radius * 2 + 7 });
+  sun.shadow.camera.updateProjectionMatrix();
+}
+
+// ===== 攻撃アニメーション =====
+const ease = {
+  inOutCubic: t => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2),
+  outQuad:    t => 1 - (1 - t) * (1 - t),
+  inQuart:    t => t * t * t * t,
+  inOutSine:  t => -(Math.cos(Math.PI * t) - 1) / 2,
+  outBack:    t => 1 + 2.70158 * Math.pow(t - 1, 3) + 1.70158 * Math.pow(t - 1, 2),
+};
+const KEYS = [
+  { t: 0.0,  pose: 'guard' },
+  { t: 0.42, pose: 'windup',     ease: ease.inOutCubic },
+  { t: 0.56, pose: 'windupHold', ease: ease.outQuad },
+  { t: 0.70, pose: 'strike',     ease: ease.inQuart },
+  { t: 0.90, pose: 'follow',     ease: ease.outQuad },
+  { t: 1.45, pose: 'guard',      ease: ease.inOutSine },
+];
+const ATTACK_END = KEYS[KEYS.length - 1].t;
+const IMPACT_T = 0.70;
+const lerp = (a, b, k) => a + (b - a) * k;
+// 補間結果は使い回しのオブジェクトに書き込む（毎ステップの生成を避ける）
+const _pose = { rs: [0, 0, 0], re: 0, rw: 0, ls: [0, 0, 0], le: [0, 0], tx: 0, ty: 0, crouch: 0 };
+function samplePose(time) {
+  for (let i = 1; i < KEYS.length; i++) {
+    if (time <= KEYS[i].t) {
+      const a = POSES[KEYS[i - 1].pose], b = POSES[KEYS[i].pose];
+      const k = KEYS[i].ease((time - KEYS[i - 1].t) / (KEYS[i].t - KEYS[i - 1].t));
+      for (const key in a) {
+        const va = a[key], vb = b[key];
+        if (Array.isArray(va)) { const o = _pose[key]; for (let j = 0; j < va.length; j++) o[j] = lerp(va[j], vb[j], k); }
+        else _pose[key] = lerp(va, vb, k);
+      }
+      return _pose;
+    }
+  }
+  return POSES.guard;
+}
+
+// =====================================================================
+// 時空のゆがみ（剣の軌跡）
+//  1) 軌跡の帯を「ゆがみ用シーン」に描き、ずらす量(RG)と強さ(B)を専用の画面に書き込む
+//  2) 最終画面を作るときに、その量だけ画面をずらして屈折させ、色ずれ・揺らめく光を足す
+//  ※ずらす量はマイナスも扱うため半精度浮動小数の画面が必要。使えない端末では普通の半透明の帯に切り替える
+// =====================================================================
+const TRAIL_N = 40; // 1/120秒ごとに記録するので約0.33秒分
+const trailPos = new Float32Array(TRAIL_N * 6);
+const trailAge = new Float32Array(TRAIL_N * 2);
+const trailSide = new Float32Array(TRAIL_N * 2);
+for (let i = 0; i < TRAIL_N; i++) { trailSide[i * 2] = 0; trailSide[i * 2 + 1] = 1; }
+const trailGeo = new THREE.BufferGeometry();
+trailGeo.setAttribute('position', new THREE.BufferAttribute(trailPos, 3));
+trailGeo.setAttribute('aAge', new THREE.BufferAttribute(trailAge, 1));
+trailGeo.setAttribute('aSide', new THREE.BufferAttribute(trailSide, 1));
+const idx = [];
+for (let i = 0; i < TRAIL_N - 1; i++) { const a = i * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+trailGeo.setIndex(idx);
+
+const distortMat = new THREE.ShaderMaterial({
+  uniforms: { uTime: { value: 0 }, uStrength: { value: 0.035 } },
+  vertexShader: /* glsl */`
+    attribute float aAge;
+    attribute float aSide;
+    varying float vAge;
+    varying float vSide;
+    void main() {
+      vAge = aAge;
+      vSide = aSide;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }`,
+  fragmentShader: /* glsl */`
+    uniform float uTime;
+    uniform float uStrength;
+    varying float vAge;
+    varying float vSide;
+    void main() {
+      float fade = 1.0 - vAge;
+      fade *= fade;                                                                      // 古い軌跡ほど弱く
+      float edge = smoothstep(0.0, 0.35, vSide) * (1.0 - smoothstep(0.9, 1.0, vSide)); // 根元と切っ先の縁をなめらかに
+      // 渦を巻くように向きが変わるずらし量
+      float a = vAge * 14.0 - uTime * 9.0 + vSide * 6.0;
+      float b = vSide * 18.0 + uTime * 13.0 - vAge * 8.0;
+      vec2 dir = vec2(sin(a) + 0.5 * sin(b * 1.7), cos(a * 1.3) + 0.5 * cos(b));
+      float k = fade * edge;
+      gl_FragColor = vec4(dir * uStrength * k, k, 1.0);
+    }`,
+  transparent: true,
+  depthTest: false,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  side: THREE.DoubleSide,
+});
+const distortScene = new THREE.Scene();
+const trailMesh = new THREE.Mesh(trailGeo, distortMat);
+trailMesh.frustumCulled = false;
+distortScene.add(trailMesh);
+
+const DISTORT_OK = renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float');
+const distortRT = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType });
+const blackTex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 0]), 1, 1);
+blackTex.needsUpdate = true;
+// 代わりの表示：ゆがみが使えない端末では、同じ形の半透明の帯を描く
+const fallbackTrail = new THREE.Mesh(trailGeo, new THREE.MeshBasicMaterial({ color: 0xbfe8ff, transparent: true, opacity: 0.45, depthWrite: false, side: THREE.DoubleSide }));
+fallbackTrail.frustumCulled = false;
+fallbackTrail.visible = false;
+if (!DISTORT_OK) scene.add(fallbackTrail);
+
+// 軌跡の記録：決まった数のベクトルを使い回す（毎回 new しない）
+const trailPool = Array.from({ length: TRAIL_N }, () => [new THREE.Vector3(), new THREE.Vector3()]);
+const trailHistory = [];
+function updateTrail(active) {
+  if (active) {
+    const pair = trailHistory.length >= TRAIL_N ? trailHistory.pop() : trailPool.pop();
+    player.trailBase.getWorldPosition(pair[0]);
+    player.trailTip.getWorldPosition(pair[1]);
+    trailHistory.unshift(pair);
+  } else if (trailHistory.length) {
+    trailPool.push(trailHistory.pop());
+  }
+}
+// GPU に送るデータの書き込みは描画の直前に1回だけ行う
+function writeTrailBuffers() {
+  const n = trailHistory.length;
+  trailMesh.visible = n > 1;
+  if (n < 2) return;
+  for (let i = 0; i < TRAIL_N; i++) {
+    const j = Math.min(i, n - 1);
+    const [b, tp] = trailHistory[j];
+    const o = i * 6;
+    trailPos[o] = b.x; trailPos[o + 1] = b.y; trailPos[o + 2] = b.z;
+    trailPos[o + 3] = tp.x; trailPos[o + 4] = tp.y; trailPos[o + 5] = tp.z;
+    trailAge[i * 2] = trailAge[i * 2 + 1] = j / (n - 1);
+  }
+  trailGeo.attributes.position.needsUpdate = true;
+  trailGeo.attributes.aAge.needsUpdate = true;
+}
+// 直近の剣先の移動方向（血しぶきの向きに使う）
+const _swing = new THREE.Vector3();
+function swingDirection() {
+  const k = Math.min(4, trailHistory.length - 1);
+  if (k >= 1) {
+    _swing.subVectors(trailHistory[0][1], trailHistory[k][1]);
+    if (_swing.lengthSq() > 1e-8) return _swing.normalize();
+  }
+  return _swing.set(0, -0.7, 0.7).normalize();
+}
+
+// ===== ポストエフェクト（影MOD風：SSAO → 時空のゆがみ合成 → ブルーム → 色調の変換） =====
+// 処理順：①シーン描画（SSAOPass が描画も兼ねる）②ゆがみ・色ずれ・周辺減光 ③ブルーム（HDRの明るい部分だけ）
+//        ④OutputPass でトーンマッピングと sRGB 変換を1回だけ行う
+const composer = new EffectComposer(renderer);
+const renderPass = new RenderPass(scene, camera);           // 影MOD風OFFのとき用
+const ssaoPass = new SSAOPass(scene, camera, innerWidth, innerHeight);
+ssaoPass.kernelRadius = 0.22;   // 遮蔽を調べる半径（m）：ブロックのすき間や付け根が暗くなる
+ssaoPass.minDistance = 0.0004;  // この2つはカメラの near〜far を0〜1とした深度の差
+ssaoPass.maxDistance = 0.012;
+const distortPass = new ShaderPass({
+  uniforms: {
+    tDiffuse: { value: null },
+    tDistort: { value: null }, // 描画先のテクスチャは複製できないため、作成後に設定する
+    uTime: { value: 0 },
+    uTexel: { value: new THREE.Vector2(1, 1) },
+    uVignette: { value: 0.72 },
+    uFlicker: { value: 1 },
+  },
+  vertexShader: /* glsl */`
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: /* glsl */`
+    uniform sampler2D tDiffuse;
+    uniform sampler2D tDistort;
+    uniform float uTime;
+    uniform vec2 uTexel;
+    uniform float uVignette;
+    uniform float uFlicker;
+    varying vec2 vUv;
+    void main() {
+      vec4 d = texture2D(tDistort, vUv);
+      vec2 off = d.rg;
+      float m = clamp(d.b, 0.0, 1.0);
+      vec2 uv = clamp(vUv + off, 0.0, 1.0);
+      // 屈折＋色ずれ（赤と青を逆方向にずらす）。画面外を読まないよう範囲を制限
+      vec3 col;
+      col.r = texture2D(tDiffuse, clamp(uv + off * 0.6, 0.0, 1.0)).r;
+      col.g = texture2D(tDiffuse, uv).g;
+      col.b = texture2D(tDiffuse, clamp(uv - off * 0.6, 0.0, 1.0)).b;
+      // ゆがんだ空間はわずかに沈んだ色にし、紫〜シアンの揺らめきを重ねる（動きを減らす設定では揺らめきを遅く）
+      float shimmer = 0.5 + 0.5 * sin(uTime * mix(4.0, 25.0, uFlicker) + (vUv.x + vUv.y) * 140.0 + m * 10.0);
+      col = mix(col, col * vec3(0.72, 0.68, 1.0), m * 0.55);
+      col += mix(vec3(0.30, 0.05, 0.55), vec3(0.10, 0.65, 0.95), shimmer) * m * 0.3;
+      // ゆがみの境界を細く光らせる
+      float dx = texture2D(tDistort, vUv + vec2(uTexel.x * 2.0, 0.0)).b - texture2D(tDistort, vUv - vec2(uTexel.x * 2.0, 0.0)).b;
+      float dy = texture2D(tDistort, vUv + vec2(0.0, uTexel.y * 2.0)).b - texture2D(tDistort, vUv - vec2(0.0, uTexel.y * 2.0)).b;
+      float rim = clamp(length(vec2(dx, dy)) * 3.0, 0.0, 1.0);
+      col += vec3(0.65, 0.85, 1.0) * rim * 0.9;
+      // 周辺減光。smoothstep は edge0 < edge1 で使う（逆順は仕様上の結果が未定義）
+      float vg = 1.0 - smoothstep(0.3, 0.95, length(vUv - 0.5));
+      col *= mix(uVignette, 1.0, vg);
+      gl_FragColor = vec4(col, 1.0);
+    }`,
+});
+distortPass.uniforms.tDistort.value = DISTORT_OK ? distortRT.texture : blackTex;
+// ブルーム：しきい値を高めにし、金属の照り返しなど本当に明るい所だけを光らせる
+const bloomPass = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.35, 0.5, 0.92);
+const outputPass = new OutputPass();
+composer.addPass(renderPass);
+composer.addPass(ssaoPass);
+composer.addPass(distortPass);
+composer.addPass(bloomPass);
+composer.addPass(outputPass);
+
+let fxOn = true;
+function applyFx() {
+  renderPass.enabled = !fxOn;
+  ssaoPass.enabled = fxOn;
+  bloomPass.enabled = fxOn;
+  distortPass.uniforms.uVignette.value = fxOn ? 0.72 : 1.0;
+  sun.shadow.radius = fxOn ? 3 : 1;
+}
+applyFx();
+
+// =====================================================================
+// 血しぶき（数の上限を決めた入れ物を使い回す）
+//  ・しずく：速度の方向に引き伸ばした小さなブロック。重力で落ち、地面で血だまりになる
+//  ・霧：細かい血の粒がふわっと広がって消える
+//  ・血だまり：地面に貼り付く薄いブロック（ボクセルの格子にそろえる）。しばらくして消える
+//  ・傷口：当たった場所の周りのブロックを血の色に塗り、しばらく血がしたたる
+// =====================================================================
+const BLOOD_COLORS = [0x8a0a12, 0x6a0710, 0xa3101a, 0x4c050b].map(c => new THREE.Color(c));
+const bloodMat = new THREE.MeshStandardMaterial({ map: TEX.matte, roughness: 0.15, metalness: 0.0, envMapIntensity: 0.8 }); // 濡れたつや
+const UNIT_BOX = new THREE.BoxGeometry(1, 1, 1);
+const ZERO_M = new THREE.Matrix4().makeScale(0, 0, 0);
+const UP = new THREE.Vector3(0, 1, 0);
+const _c = new THREE.Color();
+const _u = new THREE.Vector3();
+
+// 配列から i 番目を取り除く（最後の要素と入れ替えるので速い）
+function removeAt(items, i) {
+  const last = items.pop();
+  if (i < items.length) items[i] = last;
+}
+
+function makePool(max, castShadow) {
+  const im = new THREE.InstancedMesh(UNIT_BOX, bloodMat, max);
+  im.frustumCulled = false;
+  im.castShadow = castShadow;
+  im.receiveShadow = true;
+  for (let i = 0; i < max; i++) { im.setMatrixAt(i, ZERO_M); im.setColorAt(i, BLOOD_COLORS[0]); }
+  scene.add(im);
+  return { im, free: Array.from({ length: max }, (_, i) => max - 1 - i), items: [] };
+}
+const drops = makePool(800, true);
+const splats = makePool(600, false);
+
+function spawnBlood(point, dir, count, power) {
+  for (let k = 0; k < count; k++) {
+    const slot = drops.free.pop();
+    if (slot === undefined) break;
+    const mist = rng() < 0.3;
+    const v = new THREE.Vector3().copy(dir).multiplyScalar(power * (0.5 + rng() * 1.1))
+      .addScaledVector(randUnit(_u), power * 0.55);
+    v.y += 0.4 + rng() * 1.2;
+    if (mist) v.multiplyScalar(0.45);
+    drops.items.push({
+      slot, mist, age: 0,
+      life: mist ? 0.35 + rng() * 0.4 : 3,
+      size: V * (mist ? 0.15 + rng() * 0.15 : 0.22 + rng() * 0.4),
+      p: new THREE.Vector3().copy(point).addScaledVector(randUnit(_u), V * 0.4),
+      v,
+    });
+    _c.copy(BLOOD_COLORS[(rng() * BLOOD_COLORS.length) | 0]);
+    if (mist) _c.multiplyScalar(1.4);
+    drops.im.setColorAt(slot, _c);
+  }
+  drops.im.instanceColor.needsUpdate = true;
+}
+
+function spawnSplat(p, size) {
+  const n = 1 + (rng() < 0.5 ? 1 : 0);
+  const grid = V * 0.5; // ボクセルの半分の格子にそろえてドット感を保つ
+  for (let k = 0; k < n; k++) {
+    const slot = splats.free.pop();
+    if (slot === undefined) break;
+    const x = Math.round((p.x + (rng() - 0.5) * V) / grid) * grid;
+    const z = Math.round((p.z + (rng() - 0.5) * V) / grid) * grid;
+    const sx = Math.max(grid, Math.round(size * (1.2 + rng() * 1.8) / grid) * grid);
+    const sz = Math.max(grid, Math.round(size * (1.2 + rng() * 1.8) / grid) * grid);
+    splats.items.push({
+      slot, age: 0, life: 8 + rng() * 4,
+      p: new THREE.Vector3(x, 0.0015 + (slot % 7) * 0.0004, z), sx, sz,
+    });
+    splats.im.setColorAt(slot, _c.copy(BLOOD_COLORS[(rng() * 2 | 0) + 1]).multiplyScalar(0.7));
+  }
+  splats.im.instanceColor.needsUpdate = true;
+}
+
+const _vd = new THREE.Vector3();
+function updateBlood(dt) {
+  if (dt <= 0) return;
+  const D = drops;
+  for (let i = D.items.length - 1; i >= 0; i--) {
+    const d = D.items[i];
+    d.age += dt;
+    d.v.y -= (d.mist ? 1.0 : 9.8) * dt;
+    d.v.multiplyScalar(Math.exp(-(d.mist ? 3.0 : 0.4) * dt)); // 空気抵抗（時間の刻みに左右されない形）
+    d.p.addScaledVector(d.v, dt);
+    const landed = !d.mist && d.p.y <= d.size * 0.5;
+    if (landed) spawnSplat(d.p, d.size);
+    if (landed || d.age > d.life) {
+      D.im.setMatrixAt(d.slot, ZERO_M);
+      D.free.push(d.slot);
+      removeAt(D.items, i);
+      continue;
+    }
+    const s = d.mist ? d.size * (1 - d.age / d.life) : d.size;
+    const speed = d.v.length();
+    const stretch = d.mist ? 1 : 1 + Math.min(speed * 0.35, 2.2); // 速いほど細長く
+    _q.setFromUnitVectors(UP, speed > 1e-4 ? _vd.copy(d.v).divideScalar(speed) : UP);
+    D.im.setMatrixAt(d.slot, _m.compose(d.p, _q, _s.set(s, s * stretch, s)));
+  }
+  D.im.instanceMatrix.needsUpdate = true;
+
+  const S = splats;
+  for (let i = S.items.length - 1; i >= 0; i--) {
+    const sp = S.items[i];
+    sp.age += dt;
+    if (sp.age > sp.life) {
+      S.im.setMatrixAt(sp.slot, ZERO_M);
+      S.free.push(sp.slot);
+      removeAt(S.items, i);
+      continue;
+    }
+    const grow = Math.min(sp.age / 0.15, 1);              // 着地した瞬間に広がる
+    const shrink = Math.min(1, (sp.life - sp.age) / 1.5); // 最後の1.5秒で縮んで消える
+    const k = grow * shrink;
+    S.im.setMatrixAt(sp.slot, _m.compose(sp.p, _q.identity(), _s.set(sp.sx * k, 0.003, sp.sz * k)));
+  }
+  S.im.instanceMatrix.needsUpdate = true;
+}
+
+// 傷口：当たった位置の周りのブロックを血の色に塗る（白フラッシュ後も残るよう orig も書き換える）
+function paintWound(w, point, radius) {
+  w.root.updateMatrixWorld(true);
+  let nearest = null, best = Infinity;
+  const wp = new THREE.Vector3();
+  for (const im of w.meshes) {
+    const arr = im.instanceColor.array, orig = im.userData.orig;
+    im.userData.local.forEach((lp, i) => {
+      wp.copy(lp).applyMatrix4(im.matrixWorld);
+      const d = wp.distanceTo(point);
+      if (d < best) { best = d; nearest = im; }
+      if (d > radius || rng() > 1 - (d / radius) * 0.6) return;
+      const c = BLOOD_COLORS[(rng() * BLOOD_COLORS.length) | 0];
+      orig[i * 3] = arr[i * 3] = c.r;
+      orig[i * 3 + 1] = arr[i * 3 + 1] = c.g;
+      orig[i * 3 + 2] = arr[i * 3 + 2] = c.b;
+    });
+    im.instanceColor.needsUpdate = true;
+  }
+  // 血がしたたる場所を、当たった部位に貼り付けておく
+  if (nearest) {
+    const anchor = new THREE.Object3D();
+    nearest.parent.add(anchor);
+    anchor.position.copy(nearest.parent.worldToLocal(point.clone()));
+    return anchor;
+  }
+  return null;
+}
+// 剣の刃に血のりを付ける
+function bloodySword() {
+  for (const im of player.meshes) {
+    if (im.parent !== player.sword) continue;
+    im.userData.local.forEach((lp, i) => {
+      if (lp.y < 2 * V || rng() > 0.35) return;
+      const c = BLOOD_COLORS[(rng() * BLOOD_COLORS.length) | 0];
+      im.instanceColor.setXYZ(i, c.r, c.g, c.b);
+    });
+    im.instanceColor.needsUpdate = true;
+  }
+}
+
+// ===== 崩壊エフェクト（ブロック → ちり） =====
+const _dq = new THREE.Quaternion(), _one = new THREE.Vector3(1, 1, 1);
+const debrisSets = [];
+
+function shatter(w, hitPoint, hitDir) {
+  w.root.updateMatrixWorld(true);
+  const byMat = new Map();
+  for (const im of w.meshes) {
+    if (!byMat.has(im.material)) byMat.set(im.material, []);
+    const list = byMat.get(im.material);
+    for (let i = 0; i < im.count; i++) {
+      im.getMatrixAt(i, _m);
+      _m.premultiply(im.matrixWorld);
+      _m.decompose(_p, _q, _s);
+      const away = _p.clone().sub(hitPoint);
+      const dist = away.length();
+      if (dist > 1e-6) away.divideScalar(dist); else away.set(0, 1, 0);
+      const power = Math.exp(-dist * 2.5);
+      const vel = hitDir.clone().multiplyScalar(2.2 * power)
+        .addScaledVector(away, 1.6 * power + 0.15)
+        .add(new THREE.Vector3((rng() - 0.5) * 0.5, rng() * 0.8 * power, (rng() - 0.5) * 0.5));
+      const delay = dist * 0.3 + rng() * 0.06;
+      list.push({
+        p: _p.clone(), q: _q.clone(), v: vel, axis: randUnit(),
+        spin: (2 + rng() * 8) * (0.3 + power),
+        delay, shrinkAt: delay + 1.1 + rng() * 0.9, age: 0,
+        c: new THREE.Color().fromArray(im.userData.orig, i * 3), dusted: false,
+      });
+    }
+  }
+  w.root.visible = false;
+  const set = [];
+  for (const [mat, list] of byMat) {
+    const im = new THREE.InstancedMesh(BOX_GEO, mat, list.length);
+    list.forEach((it, i) => { im.setColorAt(i, it.c); im.setMatrixAt(i, _m.compose(it.p, it.q, _one)); });
+    im.castShadow = im.receiveShadow = true;
+    im.frustumCulled = false;
+    scene.add(im);
+    set.push({ im, list });
+  }
+  debrisSets.push(set);
+}
+
+function updateDebris(dt) {
+  const half = V * 0.5;
+  for (let si = debrisSets.length - 1; si >= 0; si--) {
+    let alive = false;
+    for (const { im, list } of debrisSets[si]) {
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i];
+        it.age += dt;
+        if (it.age >= it.delay) {
+          it.v.y -= 9.8 * dt;
+          it.p.addScaledVector(it.v, dt);
+          it.q.premultiply(_dq.setFromAxisAngle(it.axis, it.spin * dt));
+          if (it.p.y < half) {
+            it.p.y = half;
+            if (it.v.y < 0) it.v.y *= -0.25;
+            it.v.x *= 0.6; it.v.z *= 0.6; it.spin *= 0.6;
+          }
+        }
+        let scale = 1;
+        if (it.age > it.shrinkAt) {
+          if (!it.dusted) { it.dusted = true; spawnDust(it.p, it.c, 2); }
+          scale = Math.max(0, 1 - (it.age - it.shrinkAt) / 0.45);
+        }
+        if (scale > 0) alive = true;
+        _s.setScalar(Math.max(scale, 1e-4));
+        im.setMatrixAt(i, _m.compose(it.p, it.q, _s));
+      }
+      im.instanceMatrix.needsUpdate = true;
+    }
+    if (!alive) {
+      // 使い終わったブロックは場面から外して解放する（ジオメトリと材質は共有なので解放しない）
+      for (const { im } of debrisSets[si]) { scene.remove(im); im.dispose(); }
+      debrisSets.splice(si, 1);
+    }
+  }
+}
+
+// ちり（被弾時の火花にも使う）
+const DUST_MAX = 5000;
+const dustMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(V * 0.4, V * 0.4, V * 0.4), MAT.matte, DUST_MAX);
+dustMesh.frustumCulled = false;
+{
+  const white = new THREE.Color(1, 1, 1);
+  for (let i = 0; i < DUST_MAX; i++) { dustMesh.setMatrixAt(i, ZERO_M); dustMesh.setColorAt(i, white); }
+}
+scene.add(dustMesh);
+const dustFree = Array.from({ length: DUST_MAX }, (_, i) => DUST_MAX - 1 - i);
+const dust = [];
+const DUST_TINT = new THREE.Color(0xddd6c8);
+function spawnDust(pos, color, n, speed = 1) {
+  for (let k = 0; k < n; k++) {
+    const slot = dustFree.pop();
+    if (slot === undefined) break;
+    const v = new THREE.Vector3((rng() - 0.5) * 0.4, 0.3 + rng() * 0.6, (rng() - 0.5) * 0.4)
+      .addScaledVector(randUnit(_u), speed - 1);
+    dust.push({
+      slot, age: 0, life: 0.9 + rng() * 0.9,
+      p: new THREE.Vector3().copy(pos).addScaledVector(randUnit(_u), V * 0.5),
+      v,
+      q: new THREE.Quaternion().setFromAxisAngle(randUnit(_u), rng() * Math.PI),
+    });
+    dustMesh.setColorAt(slot, _c.copy(color).lerp(DUST_TINT, 0.45));
+  }
+  dustMesh.instanceColor.needsUpdate = true;
+}
+function updateDust(dt) {
+  if (!dust.length) return;
+  const drag = Math.exp(-1.2 * dt);
+  for (let i = dust.length - 1; i >= 0; i--) {
+    const d = dust[i];
+    d.age += dt;
+    const k = 1 - d.age / d.life;
+    if (k <= 0) {
+      dustMesh.setMatrixAt(d.slot, ZERO_M);
+      dustFree.push(d.slot);
+      removeAt(dust, i);
+      continue;
+    }
+    d.v.multiplyScalar(drag);
+    d.v.y += 0.25 * dt;
+    d.p.addScaledVector(d.v, dt);
+    _s.setScalar(k);
+    dustMesh.setMatrixAt(d.slot, _m.compose(d.p, d.q, _s));
+  }
+  dustMesh.instanceMatrix.needsUpdate = true;
+}
+
+// ===== 読み上げ（大きな出来事だけを通知する） =====
+const statusEl = document.getElementById('status');
+let announceTimer = 0;
+function announce(text) {
+  statusEl.textContent = '';
+  clearTimeout(announceTimer);
+  announceTimer = setTimeout(() => { statusEl.textContent = text; }, 50); // 同じ文でも読み上げ直すため
+}
+
+// ===== 動きを減らす設定（OS の「視差効果を減らす」等）への対応 =====
+const motionQuery = matchMedia('(prefers-reduced-motion: reduce)');
+let reducedMotion = motionQuery.matches;
+let shakeOn = !reducedMotion;
+const shakeBtn = document.getElementById('shakeBtn');
+function updateMotionUi() {
+  shakeBtn.textContent = `画面揺れ：${shakeOn ? 'ON' : 'OFF'}`;
+  shakeBtn.setAttribute('aria-pressed', String(shakeOn));
+  distortPass.uniforms.uFlicker.value = reducedMotion ? 0 : 1;
+}
+motionQuery.addEventListener('change', (e) => {
+  reducedMotion = e.matches;
+  shakeOn = !reducedMotion;
+  updateMotionUi();
+});
+shakeBtn.addEventListener('click', () => { shakeOn = !shakeOn; updateMotionUi(); });
+updateMotionUi();
+
+// ===== ラプトルの状態管理 =====
+// idle → knock（ノックバック）→ recover → return（定位置へ歩いて戻る）→ idle
+// 体力0：dying（光って震える）→ dead（崩壊中）→ spawn（復活）→ idle
+Object.assign(raptor, { hp: MAX_HP, state: 'idle', timer: 0, flash: 0, walk: 0, phase: 0, wounds: [], drip: 0 });
+const KNOCK_TIME = 0.45;
+const KNOCK_SPEED = 3.4;
+const RETURN_SPEED = 1.1;
+const HITTABLE = new Set(['idle', 'recover', 'return']);
+const _raptorPose = { hurt: 0, walk: 0, phase: 0 };
+const _dripPos = new THREE.Vector3(), DOWN = new THREE.Vector3(0, -1, 0);
+let hitInfo = null;
+
+// 白く光らせる。動きを減らす設定では、強い白にせず半分ほどの明るさにとどめる
+function setWhite(w, on) {
+  const s = reducedMotion ? 0.5 : 1;
+  for (const im of w.meshes) {
+    const arr = im.instanceColor.array, orig = im.userData.orig;
+    for (let i = 0; i < arr.length; i++) arr[i] = on ? orig[i] + (1 - orig[i]) * s : orig[i];
+    im.instanceColor.needsUpdate = true;
+  }
+}
+function reviveRaptor() {
+  if (raptor.state !== 'dead') return;
+  for (const im of raptor.meshes) im.userData.orig.set(im.userData.base); // 傷を消す
+  for (const a of raptor.wounds) a.removeFromParent();
+  raptor.wounds = [];
+  setWhite(raptor, false);
+  raptor.root.visible = true;
+  raptor.root.position.set(raptor.baseX, 0, raptor.baseZ);
+  raptor.root.scale.setScalar(0.001);
+  Object.assign(raptor, { hp: MAX_HP, state: 'spawn', timer: 0, flash: 0, walk: 0 });
+  updateHpCells();
+  announce('ラプトルが復活しました。HP 2');
+}
+
+function tryHit() {
+  if (!HITTABLE.has(raptor.state)) return;
+  const { dist, point } = bladeToRaptor();
+  if (dist > HIT_RADIUS) return;
+  const hitPoint = point.clone();
+  raptor.hp -= 1;
+  updateHpCells();
+  const swing = swingDirection().clone();
+  const outward = hitPoint.clone().sub(raptor.chestTarget.getWorldPosition(new THREE.Vector3()));
+  if (outward.lengthSq() > 1e-8) outward.normalize();
+  const sprayDir = swing.clone().multiplyScalar(0.7).addScaledVector(outward, 0.5);
+  if (sprayDir.lengthSq() > 1e-8) sprayDir.normalize(); else sprayDir.set(0, 0, 1);
+  hitInfo = { point: hitPoint, dir: swing.add(new THREE.Vector3(0, 0, 0.5)).normalize() };
+
+  // 血しぶき・傷口・血のり
+  const lethal = raptor.hp <= 0;
+  spawnBlood(hitPoint, sprayDir, lethal ? 160 : 90, lethal ? 3.0 : 2.3);
+  const anchor = paintWound(raptor, hitPoint, 0.12);
+  if (anchor) raptor.wounds.push(anchor);
+  bloodySword();
+  spawnDust(hitPoint, new THREE.Color(1, 0.95, 0.8), 8, 2.5); // 小さな火花
+
+  setWhite(raptor, true);
+  raptor.timer = 0;
+  if (!lethal) {
+    raptor.state = 'knock';
+    raptor.flash = 0.1;
+    hitStop = 0.08;
+    shakeAmt = 0.035;
+    announce(`命中。ラプトルの残りHP ${raptor.hp}`);
+  } else {
+    raptor.state = 'dying';
+    hitStop = 0.12;
+    shakeAmt = 0.06;
+    announce('ラプトルを倒しました');
+  }
+}
+
+function updateRaptor(dt, rawDt, t) {
+  let hurt = 0, walkTarget = 0, hop = 0;
+  const r = raptor;
+  switch (r.state) {
+    case 'knock': {
+      r.timer += dt;
+      const k = Math.min(r.timer / KNOCK_TIME, 1);
+      r.root.position.z += KNOCK_SPEED * (1 - k) ** 2 * dt;
+      hop = 0.14 * Math.sin(Math.PI * k);
+      hurt = Math.min(r.timer / 0.1, 1);
+      if (k >= 1) { r.state = 'recover'; r.timer = 0; }
+      break;
+    }
+    case 'recover':
+      r.timer += dt;
+      hurt = 1 - Math.min(r.timer / 0.35, 1);
+      if (r.timer >= 0.35) r.state = 'return';
+      break;
+    case 'return': {
+      const dz = r.baseZ - r.root.position.z;
+      const stepLen = RETURN_SPEED * dt;
+      if (Math.abs(dz) <= stepLen) { r.root.position.z = r.baseZ; r.state = 'idle'; }
+      else { r.root.position.z += Math.sign(dz) * stepLen; walkTarget = 1; }
+      r.phase += dt * 10;
+      break;
+    }
+    case 'dying':
+      r.timer += rawDt;
+      hurt = 1;
+      r.root.position.x = r.baseX + (rng() - 0.5) * 0.05;
+      if (r.timer > 0.15) {
+        r.root.position.x = r.baseX;
+        r.root.updateMatrixWorld(true);
+        shatter(r, hitInfo.point, hitInfo.dir);
+        r.state = 'dead';
+        r.timer = 0;
+      }
+      break;
+    case 'dead':
+      r.timer += rawDt;
+      if (r.timer > 3 && debrisSets.length === 0) reviveRaptor();
+      break;
+    case 'spawn': {
+      r.timer += rawDt;
+      const k = Math.min(r.timer / 0.5, 1);
+      r.root.scale.setScalar(Math.max(ease.outBack(k), 0.001));
+      if (k >= 1) r.state = 'idle';
+      break;
+    }
+  }
+  if (r.flash > 0) {
+    r.flash -= rawDt;
+    if (r.flash <= 0 && r.state !== 'dying' && r.state !== 'dead') setWhite(r, false);
+  }
+  r.walk += (walkTarget - r.walk) * (1 - Math.exp(-8 * dt)); // フレームレートに左右されない減衰
+  if (r.state !== 'dead') {
+    _raptorPose.hurt = hurt; _raptorPose.walk = r.walk; _raptorPose.phase = r.phase;
+    r.applyPose(t, _raptorPose);
+    r.groundFeet(hop);
+  }
+  // 傷口から血がしたたる
+  if (r.wounds.length && r.state !== 'dead' && r.state !== 'spawn') {
+    r.drip -= dt;
+    if (r.drip <= 0) {
+      r.drip = 0.1 + rng() * 0.25;
+      const a = r.wounds[(rng() * r.wounds.length) | 0];
+      spawnBlood(a.getWorldPosition(_dripPos), DOWN, 1, 0.25);
+    }
+  }
+}
+
+// ===== HP表示（頭上のバー＋左上の文字） =====
+const hpBar = document.getElementById('hpBar');
+const hpCells = hpBar.querySelector('.cells');
+const hpText = document.getElementById('hpText');
+for (let i = 0; i < MAX_HP; i++) hpCells.appendChild(document.createElement('span'));
+function updateHpCells() {
+  [...hpCells.children].forEach((el, i) => el.classList.toggle('empty', i >= raptor.hp));
+  hpText.textContent = raptor.hp > 0 ? `ラプトル HP ${raptor.hp} / ${MAX_HP}` : 'ラプトル 撃破';
+}
+const _hp = new THREE.Vector3();
+function updateHpBar() {
+  if (raptor.root.visible && raptor.state !== 'dead') {
+    raptor.hpAnchor.getWorldPosition(_hp).project(camera);
+    if (_hp.z < 1) {
+      hpBar.style.left = `${(_hp.x * 0.5 + 0.5) * innerWidth}px`;
+      hpBar.style.top = `${(-_hp.y * 0.5 + 0.5) * innerHeight}px`;
+      hpBar.style.display = 'block';
+      return;
+    }
+  }
+  hpBar.style.display = 'none';
+}
+
+// ===== ゲームの時間管理 =====
+// シミュレーションは 1/120 秒の固定刻みで進め、追いつけないときは最大8回で打ち切る
+const STEP = 1 / 120, MAX_STEPS = 8;
+const clock = new THREE.Clock();
+let accumulator = 0, simTime = 0;
+let attackT = -1, hitStop = 0, shakeAmt = 0;
+let userPaused = false, hiddenPaused = false;
+function rebaseClock() { clock.getDelta(); accumulator = 0; }
+
+// ===== 入力（キーボード・ボタン・ゲームパッドを「攻撃」という1つの操作にまとめる） =====
+const input = { attackQueued: false, padPrev: false };
+function queueAttack() { if (!userPaused && !hiddenPaused) input.attackQueued = true; }
+function clearInputs() { input.attackQueued = false; input.padPrev = false; }
+function pollGamepad() {
+  if (!navigator.getGamepads) return;
+  let pressed = false;
+  for (const p of navigator.getGamepads()) {
+    if (p && p.connected && ((p.buttons[0] && p.buttons[0].pressed) || (p.buttons[2] && p.buttons[2].pressed))) pressed = true;
+  }
+  if (pressed && !input.padPrev) queueAttack(); // 押した瞬間だけ
+  input.padPrev = pressed;
+}
+addEventListener('blur', clearInputs);
+addEventListener('gamepaddisconnected', clearInputs);
+
+const pauseBtn = document.getElementById('pauseBtn');
+const pauseOverlay = document.getElementById('pauseOverlay');
+function togglePause() {
+  userPaused = !userPaused;
+  pauseBtn.textContent = userPaused ? '再開' : '一時停止';
+  pauseBtn.setAttribute('aria-pressed', String(userPaused));
+  pauseOverlay.style.display = userPaused ? 'flex' : 'none';
+  clearInputs();
+  if (!userPaused) rebaseClock();
+  announce(userPaused ? '一時停止しました' : '再開しました');
+}
+// タブを切り替えたら自動で止め、戻ったら時間を取り直す（自分で止めた一時停止はそのまま）
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { hiddenPaused = true; clearInputs(); }
+  else { hiddenPaused = false; rebaseClock(); }
+});
+
+// キーボードでの視点操作（ドラッグできない場合の代わり）
+const _off = new THREE.Vector3(), _sph = new THREE.Spherical();
+function orbitBy(dTheta, zoom) {
+  _off.copy(camera.position).sub(controls.target);
+  _sph.setFromVector3(_off);
+  _sph.theta += dTheta;
+  _sph.radius = THREE.MathUtils.clamp(_sph.radius * zoom, 1.5, 15);
+  _off.setFromSpherical(_sph);
+  camera.position.copy(controls.target).add(_off);
+  controls.update();
+}
+function resetView() {
+  camera.position.copy(HOME_VIEW.pos);
+  controls.target.copy(HOME_VIEW.target);
+  controls.update();
+  announce('視点を元に戻しました');
+}
+
+document.getElementById('attackBtn').addEventListener('click', queueAttack);
+document.getElementById('reviveBtn').addEventListener('click', reviveRaptor);
+pauseBtn.addEventListener('click', togglePause);
+addEventListener('keydown', (e) => {
+  const onButton = e.target instanceof Element && e.target.closest('button');
+  switch (e.code) {
+    case 'Space':
+      if (onButton || e.repeat) return; // ボタン上の Space はボタン自身の操作に任せる
+      e.preventDefault(); queueAttack(); break;
+    case 'KeyP': if (!e.repeat) togglePause(); break;
+    case 'KeyR': if (!e.repeat) resetView(); break;
+    case 'KeyH':
+      if (!e.repeat) { shadowHelper.visible = !shadowHelper.visible; announce(shadowHelper.visible ? '影の範囲を表示' : '影の範囲を非表示'); }
+      break;
+    case 'ArrowLeft': e.preventDefault(); orbitBy(-0.08, 1); break;
+    case 'ArrowRight': e.preventDefault(); orbitBy(0.08, 1); break;
+    case 'ArrowUp': e.preventDefault(); orbitBy(0, 0.94); break;
+    case 'ArrowDown': e.preventDefault(); orbitBy(0, 1.06); break;
+  }
+});
+
+let pixelMode = false;
+const pixelBtn = document.getElementById('pixelBtn');
+pixelBtn.addEventListener('click', () => {
+  pixelMode = !pixelMode;
+  renderer.domElement.classList.toggle('pixel', pixelMode);
+  pixelBtn.textContent = `ドット表示：${pixelMode ? 'ON' : 'OFF'}`;
+  pixelBtn.setAttribute('aria-pressed', String(pixelMode));
+  resize();
+});
+const fxBtn = document.getElementById('fxBtn');
+fxBtn.addEventListener('click', () => {
+  fxOn = !fxOn;
+  applyFx();
+  fxBtn.textContent = `影MOD風：${fxOn ? 'ON' : 'OFF'}`;
+  fxBtn.setAttribute('aria-pressed', String(fxOn));
+});
+
+// ===== 画面サイズ（すべてのパスと描画先を一緒に変える） =====
+function resize() {
+  const pr = pixelMode ? 0.25 : Math.min(devicePixelRatio, 2);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setPixelRatio(pr);
+  renderer.setSize(innerWidth, innerHeight);
+  composer.setPixelRatio(pr);
+  composer.setSize(innerWidth, innerHeight);
+  const w = Math.max(1, Math.floor(innerWidth * pr / 2)), h = Math.max(1, Math.floor(innerHeight * pr / 2));
+  distortRT.setSize(w, h); // ゆがみは半分の解像度で十分（なめらかになる）
+  distortPass.uniforms.uTexel.value.set(1 / w, 1 / h);
+}
+addEventListener('resize', resize);
+resize();
+
+// ===== 1ステップ分の更新 =====
+function step(h) {
+  simTime += h;
+  let dt = h;
+  if (hitStop > 0) { hitStop -= h; dt = 0; } // ヒットストップ中はゲーム内の時間を止める
+
+  // --- プレイヤー ---
+  if (input.attackQueued) { if (attackT < 0) attackT = 0; input.attackQueued = false; }
+  let pose = POSES.guard, trailActive = false;
+  const prev = attackT;
+  if (attackT >= 0) {
+    attackT += dt;
+    if (attackT >= ATTACK_END) attackT = -1;
+    else { pose = samplePose(attackT); trailActive = attackT > 0.5 && attackT < 0.92; }
+  }
+  player.applyPose(pose, simTime);
+  player.groundFeet();
+  if (dt > 0 || !trailActive) updateTrail(trailActive); // ヒットストップ中は軌跡も止める
+  if (prev >= 0 && prev < IMPACT_T && attackT >= IMPACT_T) tryHit();
+
+  // --- ラプトル・エフェクト ---
+  updateRaptor(dt, h, simTime);
+  updateBlood(dt);
+  updateDebris(h);
+  updateDust(h);
+  shakeAmt *= Math.pow(0.02, h);
+}
+
+// ===== 描画 =====
+const shake = new THREE.Vector3();
+function render() {
+  writeTrailBuffers();
+  controls.update();
+  if (shadowHelper.visible) shadowHelper.update();
+  const s = shakeOn ? shakeAmt : 0;
+  shake.set((Math.random() - 0.5) * s, (Math.random() - 0.5) * s, 0); // 見た目だけの揺れなのでシード乱数は使わない
+  camera.position.add(shake);
+  renderer.info.reset();
+
+  // 1) 軌跡のゆがみ量を専用の画面に描く
+  distortMat.uniforms.uTime.value = simTime;
+  distortPass.uniforms.uTime.value = simTime;
+  if (DISTORT_OK) {
+    renderer.setRenderTarget(distortRT);
+    renderer.setClearColor(0x000000, 0);
+    renderer.clear();
+    if (trailMesh.visible) renderer.render(distortScene, camera);
+    renderer.setRenderTarget(null);
+  } else {
+    fallbackTrail.visible = trailMesh.visible;
+  }
+  // 2) シーン本体＋ポストエフェクト
+  composer.render();
+
+  camera.position.sub(shake);
+  updateHpBar();
+}
+
+// ===== 計測表示（1フレームの時間と描画回数。重さの比較に使う） =====
+const perfEl = document.getElementById('perf');
+let perfTime = 0, perfFrames = 0;
+function updatePerf(frameDt) {
+  perfTime += frameDt; perfFrames++;
+  if (perfTime < 0.5) return;
+  const ms = (perfTime / perfFrames) * 1000;
+  perfEl.textContent = `${ms.toFixed(1)} ms/フレーム（${(1000 / ms).toFixed(0)} fps）  描画回数 ${renderer.info.render.calls}  三角形 ${renderer.info.render.triangles}` +
+    `${DISTORT_OK ? '' : '  ※ゆがみ非対応のため代わりの軌跡を表示'}`;
+  perfTime = 0; perfFrames = 0;
+}
+
+// ===== メインループ（更新と描画はここだけが管理する） =====
+updateHpCells();
+let started = false;
+function frame() {
+  requestAnimationFrame(frame);
+  const frameDt = Math.min(clock.getDelta(), 0.25);
+  pollGamepad();
+  if (!userPaused && !hiddenPaused) {
+    accumulator += frameDt;
+    let n = 0;
+    while (accumulator >= STEP && n < MAX_STEPS) { step(STEP); accumulator -= STEP; n++; }
+    if (n === MAX_STEPS) accumulator = 0; // 追いつけない分は捨てる（一時的にスローになる）
+  }
+  render();
+  updatePerf(frameDt);
+  if (!started) { started = true; window.__sceneStarted = true; msgEl.style.display = 'none'; }
+}
+frame();
+
+// ページを離れるときに、自分で作った描画先などを解放する
+addEventListener('pagehide', () => {
+  composer.dispose();
+  distortRT.dispose();
+  blackTex.dispose();
+  renderer.dispose();
+});
+</script>
+</body>
+</html>
